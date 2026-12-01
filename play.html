@@ -1,0 +1,901 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pulau Senja — Survival Nelayan (Playable)</title>
+<style>html,body{margin:0;padding:0;background:#0d2036;height:100%}body{display:flex;align-items:center;justify-content:center}canvas{width:min(1280px,100vw);height:auto;display:block;background:#2e7fa8}</style>
+</head>
+<body>
+<canvas id="game" width="1280" height="720"></canvas>
+<script>
+
+// ===== config.js =====
+// config.js — konstanta Pulau Senja: dunia, siklus hari, biaya, resep.
+const VIEW_W = 1280;
+const VIEW_H = 720;
+const DAY_LEN = 75; // detik per hari penuh
+const WORLD = { cx: 640, cy: 380, rx: 430, ry: 250 }; // pulau pasir (elips)
+const SEA = { colorDay: '#2e7fa8', colorDusk: '#274b73', colorNight: '#0d2036' };
+const SAND = { colorDay: '#e8c97a', colorDusk: '#c99a55', colorNight: '#5d4a33' };
+const PLAYER_SPEED = 210;
+const GATHER_RANGE = 110;
+const HUNGER_RATE = 0.55; // per detik
+const HUNGER_DAMAGE = 2.2; // health/detik saat lapar
+const RECIPES = [
+  { id: 'fire', name: 'Api Unggun', cost: { wood: 5 }, key: '1', desc: 'Cahaya + aman dari penunggu' },
+  { id: 'fence', name: 'Pagar Kayu', cost: { wood: 3 }, key: '2', desc: 'Halangi penunggu malam' },
+  { id: 'spear', name: 'Tombak', cost: { wood: 2, stone: 1 }, key: '3', desc: 'Serang lebih kuat (+8 dmg)' },
+  { id: 'eat', name: 'Makan Ikan', cost: { fish: 1 }, key: '4', desc: '+25 lapar, +8 health' },
+];
+const PALM_WOOD = 3;
+const FISH_FOOD = 1;
+const ROCK_STONE = 2;
+
+// ===== random.js =====
+// random.js — RNG seeded deterministik (mulberry32) untuk ?seed=N.
+function makeRng(seed) {
+  let a = (seed >>> 0) || 1;
+  return function next() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function range(rng, min, max) { return min + rng() * (max - min); }
+function pick(rng, arr) { return arr[Math.floor(rng() * arr.length)]; }
+function hashSeed(str) {
+  let h = 2166136261;
+  for (let i = 0; i < str.length; i++) { h ^= str.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return h >>> 0;
+}
+
+// ===== world.js =====
+// world.js — bangun pulau tropis: palem, batu, titik pancing, semak, api, pagar.
+
+function createWorld(rng) {
+  const palms = [];
+  const rocks = [];
+  const fishSpots = [];
+  const bushes = [];
+  for (let i = 0; i < 9; i++) {
+    const a = rng() * Math.PI * 2, r = 0.55 + rng() * 0.38;
+    palms.push({ x: WORLD.cx + Math.cos(a) * WORLD.rx * r, y: WORLD.cy + Math.sin(a) * WORLD.ry * r, hp: 3, sway: rng() * 6.28 });
+  }
+  for (let i = 0; i < 6; i++) {
+    const a = rng() * Math.PI * 2, r = 0.35 + rng() * 0.5;
+    rocks.push({ x: WORLD.cx + Math.cos(a) * WORLD.rx * r, y: WORLD.cy + Math.sin(a) * WORLD.ry * r, hp: 3 });
+  }
+  for (let i = 0; i < 4; i++) {
+    const a = rng() * Math.PI * 2;
+    fishSpots.push({ x: WORLD.cx + Math.cos(a) * (WORLD.rx + 55), y: WORLD.cy + Math.sin(a) * (WORLD.ry + 40), bob: rng() * 6.28 });
+  }
+  for (let i = 0; i < 7; i++) {
+    const a = rng() * Math.PI * 2, r = 0.3 + rng() * 0.55;
+    bushes.push({ x: WORLD.cx + Math.cos(a) * WORLD.rx * r, y: WORLD.cy + Math.sin(a) * WORLD.ry * r, hp: 2 });
+  }
+  return { palms, rocks, fishSpots, bushes, fire: null, fences: [], firewood: 0 };
+}
+
+function onIsland(x, y) {
+  const dx = (x - WORLD.cx) / WORLD.rx, dy = (y - WORLD.cy) / WORLD.ry;
+  return dx * dx + dy * dy <= 1;
+}
+function inSea(x, y) { return !onIsland(x, y); }
+function nearest(list, x, y, maxDist) {
+  let best = null, bd = maxDist;
+  for (const it of list) {
+    const d = Math.hypot(it.x - x, it.y - y);
+    if (d < bd) { bd = d; best = it; }
+  }
+  return best;
+}
+function addFloater(state, x, y, text, color) {
+  state.floaters.push({ x, y, text, color: color || '#fff', life: 1.4, max: 1.4 });
+}
+
+// ===== player.js =====
+// player.js — nelayan: gerak, lapar, makan, kena serang, mati.
+
+function createPlayer() {
+  return { x: 640, y: 470, vx: 0, vy: 0, dir: 1, walk: 0, swing: 0, hurt: 0, hasSpear: false };
+}
+function updatePlayer(state, input, dt) {
+  const p = state.player;
+  let mx = 0, my = 0;
+  if (input.left) mx -= 1;
+  if (input.right) mx += 1;
+  if (input.up) my -= 1;
+  if (input.down) my += 1;
+  const len = Math.hypot(mx, my) || 1;
+  p.vx = (mx / len) * PLAYER_SPEED; p.vy = (my / len) * PLAYER_SPEED;
+  if (mx !== 0 || my !== 0) {
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.x = Math.max(60, Math.min(1220, p.x)); p.y = Math.max(150, Math.min(680, p.y));
+    p.dir = mx !== 0 ? Math.sign(mx) : p.dir;
+    p.walk += dt * 10;
+  }
+  if (p.swing > 0) p.swing -= dt;
+  if (p.hurt > 0) p.hurt -= dt;
+  state.hunger = Math.max(0, state.hunger - HUNGER_RATE * dt);
+  if (state.hunger <= 0) {
+    state.health -= HUNGER_DAMAGE * dt;
+    if (Math.random() < dt * 0.5) addFloater(state, p.x, p.y - 60, 'LAPAR!', '#ff5a4e');
+  }
+  if (state.health <= 0) { state.health = 0; state.over = true; }
+}
+function hurtPlayer(state, dmg, fromX, fromY) {
+  if (state.over || state.player.hurt > 0) return;
+  state.health = Math.max(0, state.health - dmg);
+  state.player.hurt = 0.6;
+  state.shake = 10;
+  addFloater(state, state.player.x, state.player.y - 70, '-' + dmg, '#ff5a4e');
+  state.audio.hit();
+  if (state.health <= 0) state.over = true;
+}
+function eatFish(state) {
+  if (state.inv.fish < 1) return false;
+  state.inv.fish -= 1;
+  state.hunger = Math.min(100, state.hunger + 25);
+  state.health = Math.min(100, state.health + 8);
+  addFloater(state, state.player.x, state.player.y - 70, '+25 Lapar  +8 HP', '#7dff8a');
+  state.audio.eat();
+  return true;
+}
+
+// ===== gather.js =====
+// gather.js — kumpul resource: tebang palem, pancing, pecah batu, petik semak.
+
+function nearestGatherable(state) {
+  const p = state.player;
+  const palm = nearest(state.world.palms, p.x, p.y, GATHER_RANGE);
+  if (palm) return { kind: 'palm', it: palm };
+  const rock = nearest(state.world.rocks, p.x, p.y, GATHER_RANGE);
+  if (rock) return { kind: 'rock', it: rock };
+  const bush = nearest(state.world.bushes, p.x, p.y, GATHER_RANGE);
+  if (bush) return { kind: 'bush', it: bush };
+  const spot = nearest(state.world.fishSpots, p.x, p.y, GATHER_RANGE + 30);
+  if (spot) return { kind: 'fish', it: spot };
+  return null;
+}
+function gather(state) {
+  const p = state.player;
+  if (p.swing > 0) return;
+  p.swing = 0.35;
+  const target = nearestGatherable(state);
+  if (!target) { state.audio.swing(); return; }
+  const it = target.it;
+  it.hp -= 1;
+  state.audio.chop();
+  if (it.hp > 0) {
+    addFloater(state, it.x, it.y - 40, target.kind === 'fish' ? '...' : 'TOK!', '#ffe9a8');
+    return;
+  }
+  if (target.kind === 'palm') {
+    state.inv.wood += PALM_WOOD;
+    addFloater(state, it.x, it.y - 50, '+' + PALM_WOOD + ' Kayu', '#ffd23f');
+    state.world.palms.splice(state.world.palms.indexOf(it), 1);
+  } else if (target.kind === 'rock') {
+    state.inv.stone += ROCK_STONE;
+    addFloater(state, it.x, it.y - 40, '+' + ROCK_STONE + ' Batu', '#cfd6dd');
+    state.world.rocks.splice(state.world.rocks.indexOf(it), 1);
+  } else if (target.kind === 'bush') {
+    state.inv.fish += 1;
+    addFloater(state, it.x, it.y - 40, '+1 Buah', '#7dff8a');
+    state.world.bushes.splice(state.world.bushes.indexOf(it), 1);
+  } else {
+    state.inv.fish += FISH_FOOD + 1;
+    addFloater(state, it.x, it.y - 40, '+' + (FISH_FOOD + 1) + ' Ikan', '#7dd7ff');
+    it.hp = 3;
+  }
+  state.audio.pickup();
+}
+function attack(state) {
+  // Klik dekat ancaman = serang dengan tombak/tangan.
+  const p = state.player;
+  if (p.swing > 0) return;
+  p.swing = 0.35;
+  const dmg = p.hasSpear ? 14 : 6;
+  let hit = false;
+  for (const t of state.threats) {
+    if (Math.hypot(t.x - p.x, t.y - p.y) < 120) {
+      t.hp -= dmg; hit = true;
+      addFloater(state, t.x, t.y - 40, '-' + dmg, '#ffd23f');
+      if (t.hp <= 0) { t.dead = true; addFloater(state, t.x, t.y - 60, 'TERUSIR!', '#7dff8a'); state.audio.kill(); }
+    }
+  }
+  if (!hit) gather(state);
+  else state.audio.hit();
+}
+
+// ===== craft.js =====
+// craft.js — resep craft: api unggun, pagar, tombak, makan.
+
+function canCraft(state, recipe) {
+  for (const k of Object.keys(recipe.cost)) {
+    if ((state.inv[k] || 0) < recipe.cost[k]) return false;
+  }
+  return true;
+}
+function doCraft(state, id) {
+  const recipe = RECIPES.find((r) => r.id === id);
+  if (!recipe || !canCraft(state, recipe)) return false;
+  for (const k of Object.keys(recipe.cost)) state.inv[k] -= recipe.cost[k];
+  const p = state.player;
+  if (id === 'fire') {
+    state.world.fire = { x: p.x + 70 * p.dir, y: p.y + 30, lit: true, fuel: 100 };
+    addFloater(state, p.x, p.y - 70, 'API MENYALA!', '#ff9a3c');
+  } else if (id === 'fence') {
+    state.world.fences.push({ x: p.x + 80 * p.dir, y: p.y, hp: 30 });
+    addFloater(state, p.x, p.y - 70, 'PAGAR DIBANGUN', '#ffd23f');
+  } else if (id === 'spear') {
+    p.hasSpear = true; state.inv.spear = 1;
+    addFloater(state, p.x, p.y - 70, 'TOMBAK SIAP!', '#ffd23f');
+  } else if (id === 'eat') {
+    state.hunger = Math.min(100, state.hunger + 25);
+    state.health = Math.min(100, state.health + 8);
+    addFloater(state, p.x, p.y - 70, '+25 Lapar  +8 HP', '#7dff8a');
+  }
+  state.audio.craft();
+  return true;
+}
+function craftByKey(state, key) {
+  const recipe = RECIPES.find((r) => r.key === key);
+  if (!recipe) return;
+  if (recipe.id === 'eat') {
+    if (state.inv.fish < 1) { addFloater(state, state.player.x, state.player.y - 70, 'Tak ada ikan!', '#ff5a4e'); return; }
+    state.inv.fish -= 1;
+    state.hunger = Math.min(100, state.hunger + 25);
+    state.health = Math.min(100, state.health + 8);
+    addFloater(state, state.player.x, state.player.y - 70, '+25 Lapar  +8 HP', '#7dff8a');
+    state.audio.eat();
+    return;
+  }
+  doCraft(state, recipe.id);
+}
+
+// ===== threats.js =====
+// threats.js — hiu di laut, penunggu pulau di malam hari, hujan/badai.
+
+function spawnThreat(state, kind, x, y) {
+  const base = kind === 'shark'
+    ? { kind, x, y, hp: 30, speed: 70, dmg: 10, r: 34 }
+    : { kind, x, y, hp: 20, speed: 55, dmg: 12, r: 26 };
+  state.threats.push(base);
+  return base;
+}
+function updateThreats(state, dt) {
+  const p = state.player;
+  const night = state.darkness > 0.55;
+  // Hiu: patroli laut siang hari, dekati pantai saat pemain di air dangkal.
+  if (!state.shark && state.dayT > 5) {
+    state.shark = spawnThreat(state, 'shark', WORLD.cx + WORLD.rx + 90, WORLD.cy + 60);
+  }
+  if (state.shark) {
+    const s = state.shark;
+    const tx = p.x, ty = Math.min(p.y, WORLD.cy + WORLD.ry + 30);
+    const dx = tx - s.x, dy = ty - s.y, d = Math.hypot(dx, dy) || 1;
+    s.x += (dx / d) * s.speed * dt * (night ? 1.4 : 0.8);
+    s.y += (dy / d) * s.speed * dt * 0.5;
+    s.x = Math.max(40, Math.min(1240, s.x)); s.y = Math.max(120, Math.min(700, s.y));
+    if (d < 70) { hurtPlayer(state, s.dmg, s.x, s.y); s.x += (s.x - p.x) * 0.4; }
+    if (s.hp <= 0) { s.dead = true; state.shark = null; }
+  }
+  // Penunggu: muncul tiap malam, mendekat dari tepi gelap.
+  if (night && state.threats.filter((t) => t.kind === 'wraith').length < 2 && Math.random() < dt * 0.25) {
+    const edge = Math.random() < 0.5 ? 60 : 1220;
+    spawnThreat(state, 'wraith', edge, 200 + Math.random() * 380);
+    addFloater(state, 640, 120, 'PENUNGGU MENDEKAT...', '#c99aff');
+    state.audio.howl();
+  }
+  for (const t of state.threats) {
+    if (t.kind !== 'wraith') continue;
+    const dx = p.x - t.x, dy = p.y - t.y, d = Math.hypot(dx, dy) || 1;
+    // Api unggun mengusir penunggu; pagar menahan.
+    const fire = state.world.fire;
+    const fireDist = fire ? Math.hypot(fire.x - t.x, fire.y - t.y) : 9999;
+    if (fire && fireDist < 150) {
+      t.x -= (dx / d) * t.speed * dt * 1.2; t.y -= (dy / d) * t.speed * dt;
+    } else {
+      t.x += (dx / d) * t.speed * dt; t.y += (dy / d) * t.speed * dt;
+    }
+    let blocked = false;
+    for (const f of state.world.fences) {
+      if (Math.hypot(f.x - t.x, f.y - t.y) < 46) { blocked = true; f.hp -= dt * 6; if (f.hp <= 0) f.broken = true; }
+    }
+    state.world.fences = state.world.fences.filter((f) => !f.broken);
+    if (!blocked && d < 52) { hurtPlayer(state, t.dmg, t.x, t.y); t.x -= (dx / d) * 60; t.y -= (dy / d) * 60; }
+    if (t.hp <= 0) t.dead = true;
+  }
+  state.threats = state.threats.filter((t) => !t.dead);
+  if (state.shark && state.shark.dead) state.shark = null;
+  // Hujan: peluang badai tiap malam, kurangi visibilitas.
+  if (night && !state.rain && Math.random() < dt * 0.06) { state.rain = true; state.rainT = 8 + Math.random() * 8; }
+  if (state.rain) {
+    state.rainT -= dt;
+    if (state.rainT <= 0) state.rain = false;
+  }
+}
+function threatDirection(state) {
+  // Arah ancaman terdekat untuk indikator tepi layar.
+  const p = state.player;
+  let best = null, bd = 1e9;
+  for (const t of state.threats) {
+    const d = Math.hypot(t.x - p.x, t.y - p.y);
+    if (d < bd) { bd = d; best = t; }
+  }
+  return best ? { x: best.x - p.x, y: best.y - p.y, dist: bd, kind: best.kind } : null;
+}
+
+// ===== input.js =====
+// input.js — keyboard + mouse untuk Pulau Senja.
+function createInput(canvas) {
+  const input = {
+    left: false, right: false, up: false, down: false,
+    mouseX: 640, mouseY: 360, clicked: false, keys: {},
+  };
+  const keymap = { ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right', ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down' };
+  window.addEventListener('keydown', (e) => {
+    if (keymap[e.code]) { input[keymap[e.code]] = true; e.preventDefault(); }
+    input.keys[e.code] = true;
+    if (['KeyE', 'KeyC', 'KeyP', 'KeyM', 'Digit1', 'Digit2', 'Digit3', 'Digit4'].includes(e.code)) {
+      input.pressed = e.code;
+    }
+  });
+  window.addEventListener('keyup', (e) => {
+    if (keymap[e.code]) input[keymap[e.code]] = false;
+    input.keys[e.code] = false;
+  });
+  canvas.addEventListener('mousemove', (e) => {
+    const r = canvas.getBoundingClientRect();
+    input.mouseX = (e.clientX - r.left) * (canvas.width / r.width);
+    input.mouseY = (e.clientY - r.top) * (canvas.height / r.height);
+  });
+  canvas.addEventListener('mousedown', (e) => {
+    const r = canvas.getBoundingClientRect();
+    input.mouseX = (e.clientX - r.left) * (canvas.width / r.width);
+    input.mouseY = (e.clientY - r.top) * (canvas.height / r.height);
+    input.clicked = true;
+  });
+  return input;
+}
+function consumePress(input) {
+  const p = input.pressed || null;
+  input.pressed = null;
+  return p;
+}
+function consumeClick(input) {
+  const c = input.clicked;
+  input.clicked = false;
+  return c;
+}
+
+// ===== audio.js =====
+// audio.js — SFX WebAudio tersintesis, tanpa file audio.
+function createAudio() {
+  let ctx = null, muted = false;
+  function ac() {
+    if (!ctx) { try { ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return null; } }
+    if (ctx && ctx.state === 'suspended') ctx.resume();
+    return ctx;
+  }
+  function tone(freq, dur, type, vol, slide) {
+    if (muted) return;
+    const c = ac(); if (!c) return;
+    const o = c.createOscillator(), g = c.createGain();
+    o.type = type || 'sine'; o.frequency.setValueAtTime(freq, c.currentTime);
+    if (slide) o.frequency.exponentialRampToValueAtTime(slide, c.currentTime + dur);
+    g.gain.setValueAtTime(vol || 0.12, c.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + dur);
+    o.connect(g); g.connect(c.destination);
+    o.start(); o.stop(c.currentTime + dur);
+  }
+  return {
+    get muted() { return muted; },
+    toggleMute() { muted = !muted; return muted; },
+    chop() { tone(180, 0.08, 'square', 0.10, 90); },
+    pickup() { tone(660, 0.12, 'sine', 0.12, 990); },
+    craft() { tone(440, 0.15, 'triangle', 0.12, 660); tone(880, 0.2, 'sine', 0.08, 880); },
+    hit() { tone(140, 0.18, 'sawtooth', 0.14, 60); },
+    swing() { tone(300, 0.08, 'sine', 0.06, 500); },
+    eat() { tone(520, 0.1, 'sine', 0.1, 780); tone(780, 0.12, 'sine', 0.08, 1040); },
+    kill() { tone(520, 0.25, 'triangle', 0.12, 130); },
+    howl() { tone(220, 0.7, 'sawtooth', 0.05, 440); },
+    day() { tone(523, 0.15, 'sine', 0.1); tone(659, 0.15, 'sine', 0.1); tone(784, 0.3, 'sine', 0.1); },
+  };
+}
+
+// ===== render.js =====
+// render.js — gambar dunia pulau: laut, pasir, palem, api, karakter, ancaman, hujan.
+
+function mix(a, b, t) {
+  const pa = parseInt(a.slice(1), 16), pb = parseInt(b.slice(1), 16);
+  const r = Math.round(((pa >> 16) & 255) * (1 - t) + ((pb >> 16) & 255) * t);
+  const g = Math.round(((pa >> 8) & 255) * (1 - t) + ((pb >> 8) & 255) * t);
+  const bl = Math.round((pa & 255) * (1 - t) + (pb & 255) * t);
+  return 'rgb(' + r + ',' + g + ',' + bl + ')';
+}
+function skyColor(state) {
+  const d = state.darkness;
+  if (d < 0.3) return mix('#7ec8e8', '#f7b267', Math.min(1, d * 2));
+  return mix('#f7b267', '#0d2036', (d - 0.3) / 0.7);
+}
+function drawWorld(ctx, state) {
+  const d = state.darkness;
+  // Langit/laut.
+  ctx.fillStyle = skyColor(state);
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  ctx.fillStyle = mix(SEA.colorDay, SEA.colorNight, d);
+  ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+  // Ombak.
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)';
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 6; i++) {
+    const y = 90 + i * 95 + Math.sin(state.time * 0.8 + i) * 6;
+    ctx.beginPath();
+    for (let x = 0; x <= VIEW_W; x += 40) ctx.lineTo(x, y + Math.sin(x * 0.02 + state.time + i) * 5);
+    ctx.stroke();
+  }
+  // Pulau pasir.
+  ctx.fillStyle = mix(SAND.colorDay, SAND.colorNight, d);
+  ctx.beginPath(); ctx.ellipse(WORLD.cx, WORLD.cy, WORLD.rx, WORLD.ry, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,240,200,0.6)'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.ellipse(WORLD.cx, WORLD.cy, WORLD.rx, WORLD.ry, 0, 0, Math.PI * 2); ctx.stroke();
+  // Matahari / bulan.
+  const sunX = 1080, sunY = 90;
+  if (d < 0.6) {
+    ctx.fillStyle = '#ffd94d'; ctx.beginPath(); ctx.arc(sunX, sunY, 42, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = 'rgba(255,217,77,0.25)'; ctx.beginPath(); ctx.arc(sunX, sunY, 66, 0, Math.PI * 2); ctx.fill();
+  } else {
+    ctx.fillStyle = '#e8ecf5'; ctx.beginPath(); ctx.arc(sunX, sunY, 34, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#c8cede'; ctx.beginPath(); ctx.arc(sunX - 12, sunY - 8, 8, 0, Math.PI * 2); ctx.fill();
+  }
+  // Titik pancing (laut).
+  for (const s of state.world.fishSpots) {
+    ctx.fillStyle = 'rgba(125,215,255,0.8)';
+    ctx.beginPath(); ctx.arc(s.x, s.y + Math.sin(state.time * 2 + s.bob) * 3, 16, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 20px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('🐟', s.x, s.y + 7);
+  }
+  // Semak buah.
+  for (const b of state.world.bushes) {
+    ctx.fillStyle = '#2e7d32'; ctx.beginPath(); ctx.arc(b.x, b.y, 22, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#ff5a4e';
+    for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(b.x - 10 + i * 10, b.y - 4 + (i % 2) * 8, 4, 0, Math.PI * 2); ctx.fill(); }
+  }
+  // Batu.
+  for (const r of state.world.rocks) {
+    ctx.fillStyle = '#8d99a6'; ctx.beginPath(); ctx.ellipse(r.x, r.y, 26, 18, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#6c7885'; ctx.beginPath(); ctx.ellipse(r.x - 6, r.y - 4, 12, 8, 0, 0, Math.PI * 2); ctx.fill();
+  }
+  // Pagar.
+  for (const f of state.world.fences) {
+    ctx.fillStyle = '#8a5a2b';
+    ctx.fillRect(f.x - 34, f.y - 26, 68, 10); ctx.fillRect(f.x - 34, f.y - 6, 68, 10);
+    ctx.fillRect(f.x - 30, f.y - 34, 8, 48); ctx.fillRect(f.x + 22, f.y - 34, 8, 48);
+  }
+  // Api unggun.
+  if (state.world.fire) drawFire(ctx, state.world.fire, state.time);
+  // Palem.
+  for (const p of state.world.palms) drawPalm(ctx, p, state.time, d);
+  // Hiu + penunggu.
+  for (const t of state.threats) {
+    if (t.kind === 'shark') drawShark(ctx, t, state.time);
+    else drawWraith(ctx, t, state.time);
+  }
+  // Nelayan (BESAR).
+  drawPlayer(ctx, state);
+  // Hujan.
+  if (state.rain) {
+    ctx.strokeStyle = 'rgba(180,200,255,0.5)'; ctx.lineWidth = 2;
+    for (let i = 0; i < 90; i++) {
+      const x = (i * 137 + state.time * 300) % 1320 - 20, y = (i * 89 + state.time * 500) % 760 - 20;
+      ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x - 8, y + 22); ctx.stroke();
+    }
+  }
+  // Kegelapan malam (di atas dunia, di bawah HUD).
+  if (d > 0.05) {
+    ctx.fillStyle = 'rgba(6,12,28,' + (d * 0.55).toFixed(2) + ')';
+    ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    // Lingkaran cahaya api.
+    if (state.world.fire) {
+      const f = state.world.fire;
+      const g = ctx.createRadialGradient(f.x, f.y - 10, 10, f.x, f.y - 10, 190);
+      g.addColorStop(0, 'rgba(255,170,60,0.55)'); g.addColorStop(1, 'rgba(255,170,60,0)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(f.x, f.y - 10, 190, 0, Math.PI * 2); ctx.fill();
+    }
+  }
+  // Angka melayang.
+  ctx.textAlign = 'center';
+  for (const f of state.floaters) {
+    ctx.globalAlpha = Math.max(0, f.life / f.max);
+    ctx.font = 'bold 24px sans-serif';
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, f.x, f.y - (1.4 - f.life) * 40);
+    ctx.globalAlpha = 1;
+  }
+  // Indikator tepi layar: arah ancaman.
+  const dir = threatDirection(state);
+  if (dir && dir.dist > 160) {
+    const ang = Math.atan2(dir.y, dir.x);
+    const ex = 640 + Math.cos(ang) * 560, ey = 360 + Math.sin(ang) * 290;
+    ctx.fillStyle = dir.kind === 'shark' ? '#7dd7ff' : '#c99aff';
+    ctx.beginPath(); ctx.arc(ex, ey, 26, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 22px sans-serif';
+    ctx.fillText(dir.kind === 'shark' ? '🦈' : '👁', ex, ey + 8);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 15px sans-serif';
+    ctx.fillText('BAHAYA', ex, ey + 44);
+  }
+}
+function drawFire(ctx, f, t) {
+  ctx.fillStyle = '#6b6f75';
+  ctx.beginPath(); ctx.ellipse(f.x, f.y + 8, 34, 12, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#8a5a2b';
+  ctx.fillRect(f.x - 26, f.y - 2, 52, 7); ctx.fillRect(f.x - 26, f.y + 4, 52, 7);
+  const fl = 36 + Math.sin(t * 9) * 8;
+  ctx.fillStyle = '#ff7a1a';
+  ctx.beginPath(); ctx.moveTo(f.x - 18, f.y); ctx.quadraticCurveTo(f.x, f.y - fl - 18, f.x + 18, f.y); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#ffd23f';
+  ctx.beginPath(); ctx.moveTo(f.x - 10, f.y); ctx.quadraticCurveTo(f.x, f.y - fl, f.x + 10, f.y); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('🔥 API UNGGUN', f.x, f.y + 34);
+}
+function drawPalm(ctx, p, t, d) {
+  const sway = Math.sin(t * 1.2 + p.sway) * 6;
+  ctx.strokeStyle = '#7a4a21'; ctx.lineWidth = 12; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.quadraticCurveTo(p.x + 10, p.y - 50, p.x + sway, p.y - 88); ctx.stroke();
+  ctx.fillStyle = d > 0.5 ? '#1d5c2e' : '#2f9e44';
+  for (let i = 0; i < 6; i++) {
+    const a = -0.4 - i * 0.45 + Math.sin(t + p.sway) * 0.05;
+    ctx.beginPath(); ctx.ellipse(p.x + sway + Math.cos(a) * 34, p.y - 88 + Math.sin(a) * 18, 36, 9, a, 0, Math.PI * 2); ctx.fill();
+  }
+}
+function drawShark(ctx, s, t) {
+  const bob = Math.sin(t * 3) * 4;
+  ctx.fillStyle = '#5a6b7d';
+  ctx.beginPath(); ctx.ellipse(s.x, s.y + bob, 52, 18, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(s.x - 48, s.y + bob); ctx.lineTo(s.x - 72, s.y + bob - 14); ctx.lineTo(s.x - 72, s.y + bob + 12); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(s.x - 6, s.y + bob - 14); ctx.lineTo(s.x + 10, s.y + bob - 34); ctx.lineTo(s.x + 22, s.y + bob - 12); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(s.x + 34, s.y + bob - 4, 6, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(s.x + 36, s.y + bob - 4, 3, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ff5a4e'; ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('🦈 HIU', s.x, s.y + bob - 44);
+}
+function drawWraith(ctx, w, t) {
+  const bob = Math.sin(t * 4) * 5;
+  ctx.fillStyle = 'rgba(120,60,180,0.9)';
+  ctx.beginPath(); ctx.moveTo(w.x, w.y - 52 + bob);
+  ctx.quadraticCurveTo(w.x + 26, w.y - 20 + bob, w.x + 18, w.y + 18 + bob);
+  ctx.lineTo(w.x - 18, w.y + 18 + bob);
+  ctx.quadraticCurveTo(w.x - 26, w.y - 20 + bob, w.x, w.y - 52 + bob);
+  ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(w.x - 8, w.y - 30 + bob, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(w.x + 8, w.y - 30 + bob, 5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#ff2d55';
+  ctx.beginPath(); ctx.arc(w.x - 8, w.y - 30 + bob, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(w.x + 8, w.y - 30 + bob, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#c99aff'; ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('👁 PENUNGGU', w.x, w.y - 62 + bob);
+}
+function drawPlayer(ctx, state) {
+  const p = state.player;
+  const bob = Math.sin(p.walk) * 3;
+  const hurt = p.hurt > 0;
+  ctx.save();
+  ctx.translate(p.x, p.y);
+  ctx.scale(1.25, 1.25);
+  if (hurt) ctx.globalAlpha = 0.6 + Math.sin(state.time * 30) * 0.3;
+  // Bayangan.
+  ctx.fillStyle = 'rgba(0,0,0,0.25)';
+  ctx.beginPath(); ctx.ellipse(0, 6, 34, 10, 0, 0, Math.PI * 2); ctx.fill();
+  // Kaki.
+  ctx.fillStyle = '#5a3a1e';
+  const step = Math.sin(p.walk) * 10;
+  ctx.fillRect(-16 + step, -18, 12, 22); ctx.fillRect(4 - step, -18, 12, 22);
+  // Badan (kaus nelayan).
+  ctx.fillStyle = '#e8503a';
+  ctx.beginPath(); ctx.roundRect(-24, -62 + bob, 48, 48, 10); ctx.fill();
+  ctx.fillStyle = '#fff'; ctx.fillRect(-24, -40 + bob, 48, 6);
+  // Kepala + topi jerami.
+  ctx.fillStyle = '#f2c184';
+  ctx.beginPath(); ctx.arc(0, -74 + bob, 20, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#e8c97a';
+  ctx.beginPath(); ctx.ellipse(0, -88 + bob, 34, 9, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#c9a13b'; ctx.beginPath(); ctx.arc(0, -88 + bob, 15, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = '#222';
+  ctx.beginPath(); ctx.arc(-7 * p.dir, -76 + bob, 2.5, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(7 * p.dir, -76 + bob, 2.5, 0, Math.PI * 2); ctx.fill();
+  // Tombak di tangan.
+  if (p.hasSpear || p.swing > 0) {
+    ctx.save();
+    ctx.translate(26 * p.dir, -40 + bob);
+    ctx.rotate(p.swing > 0 ? -0.9 * p.dir : -0.5 * p.dir);
+    ctx.strokeStyle = '#8a5a2b'; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.moveTo(0, 44); ctx.lineTo(0, -52); ctx.stroke();
+    ctx.fillStyle = '#cfd6dd';
+    ctx.beginPath(); ctx.moveTo(-7, -52); ctx.lineTo(0, -72); ctx.lineTo(7, -52); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+  // Nama + label.
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 17px sans-serif'; ctx.textAlign = 'center';
+  ctx.fillText('NELAYAN  •  HARI ' + state.day, p.x, p.y - 140);
+}
+
+// ===== hud.js =====
+// hud.js — HUD di atas canvas: bar health/hunger, hari + jam, inventory, menu craft.
+
+function bar(ctx, x, y, w, h, frac, color, label, value) {
+  ctx.fillStyle = 'rgba(0,0,0,0.55)';
+  ctx.beginPath(); ctx.roundRect(x - 2, y - 2, w + 4, h + 4, 6); ctx.fill();
+  ctx.fillStyle = '#222'; ctx.fillRect(x, y, w, h);
+  ctx.fillStyle = color; ctx.fillRect(x, y, w * Math.max(0, Math.min(1, frac)), h);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 15px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText(label + ' ' + value, x + 6, y + h - 5);
+}
+function drawHUD(ctx, state) {
+  // Panel atas.
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.beginPath(); ctx.roundRect(12, 10, 560, 86, 10); ctx.fill();
+  bar(ctx, 24, 22, 240, 20, state.health / 100, '#e8384f', '❤', Math.round(state.health));
+  bar(ctx, 24, 50, 240, 20, state.hunger / 100, '#f5a623', '🍗', Math.round(state.hunger));
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 24px sans-serif'; ctx.textAlign = 'left';
+  ctx.fillText('HARI ' + state.day, 290, 40);
+  ctx.font = 'bold 16px sans-serif';
+  ctx.fillStyle = state.darkness > 0.55 ? '#c99aff' : '#ffd23f';
+  ctx.fillText(state.darkness > 0.55 ? '🌙 MALAM — PENUNGGU AKTIF' : state.darkness > 0.3 ? '🌇 SENJA' : '☀️ SIANG', 290, 64);
+  // Jam hari (progress bar).
+  ctx.fillStyle = 'rgba(0,0,0,0.45)'; ctx.fillRect(290, 74, 220, 8);
+  ctx.fillStyle = '#ffd23f'; ctx.fillRect(290, 74, 220 * (state.dayT / 75), 8);
+  // Skor bertahan.
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 18px sans-serif'; ctx.textAlign = 'right';
+  ctx.fillText('⏱ ' + Math.round(state.time) + ' dtk', VIEW_W - 24, 34);
+  if (state.rain) { ctx.fillStyle = '#7dd7ff'; ctx.fillText('🌧 BADAI HUJAN', VIEW_W - 24, 60); }
+  if (state.audio.muted) { ctx.fillStyle = '#ccc'; ctx.fillText('🔇 MUTE (M)', VIEW_W - 24, 84); }
+  // Inventory strip bawah.
+  const items = [
+    { icon: '🪵', name: 'Kayu', n: state.inv.wood },
+    { icon: '🪨', name: 'Batu', n: state.inv.stone },
+    { icon: '🐟', name: 'Ikan', n: state.inv.fish },
+    { icon: '🔱', name: 'Tombak', n: state.inv.spear },
+  ];
+  const bw = 150, gap = 10, total = items.length * bw + (items.length - 1) * gap;
+  let x = (VIEW_W - total) / 2;
+  const y = VIEW_H - 64;
+  ctx.textAlign = 'left';
+  items.forEach((it, i) => {
+    ctx.fillStyle = state.selected === i ? 'rgba(255,210,63,0.85)' : 'rgba(0,0,0,0.6)';
+    ctx.beginPath(); ctx.roundRect(x, y, bw, 52, 8); ctx.fill();
+    ctx.fillStyle = state.selected === i ? '#111' : '#fff';
+    ctx.font = 'bold 22px sans-serif';
+    ctx.fillText(it.icon + ' ' + it.name, x + 10, y + 24);
+    ctx.font = 'bold 20px sans-serif';
+    ctx.fillText('x' + it.n + '   [' + (i + 1) + ']', x + 10, y + 46);
+    x += bw + gap;
+  });
+  // Menu craft.
+  if (state.craftOpen) {
+    ctx.fillStyle = 'rgba(0,0,0,0.75)';
+    ctx.beginPath(); ctx.roundRect(36, 130, 520, 300, 12); ctx.fill();
+    ctx.fillStyle = '#ffd23f'; ctx.font = 'bold 26px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('🔨 CRAFT — tekan 1-4', 296, 168);
+    ctx.textAlign = 'left';
+    RECIPES.forEach((r, i) => {
+      const ok = canCraft(state, r);
+      const ry = 200 + i * 52;
+      ctx.fillStyle = ok ? '#7dff8a' : '#888';
+      ctx.font = 'bold 20px sans-serif';
+      const cost = Object.entries(r.cost).map(([k, v]) => v + ' ' + k).join(' + ');
+      ctx.fillText('[' + r.key + '] ' + r.name + ' — ' + cost, 66, ry);
+      ctx.fillStyle = '#ddd'; ctx.font = '16px sans-serif';
+      ctx.fillText(r.desc + (ok ? '  ✓ BISA' : '  ✗ kurang bahan'), 66, ry + 22);
+    });
+    ctx.fillStyle = '#ccc'; ctx.font = '15px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('C tutup  •  Kayu: api vs pagar — pilih satu!', 296, 410);
+  }
+  // Hint bawah.
+  if (!state.craftOpen && !state.over && state.started) {
+    ctx.fillStyle = 'rgba(0,0,0,0.5)'; ctx.font = '15px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('WASD gerak • Klik tebang/pancing/serang • E kumpul • C craft • P jeda • M suara', 640, VIEW_H - 76);
+  }
+  // Banner (mis. HARI 3 BERTAHAN).
+  if (state.banner) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)';
+    ctx.beginPath(); ctx.roundRect(390, 200, 500, 70, 12); ctx.fill();
+    ctx.fillStyle = '#ffd23f'; ctx.font = 'bold 34px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText(state.banner, 640, 246);
+  }
+  // Layar awal.
+  if (!state.started) {
+    ctx.fillStyle = 'rgba(4,10,24,0.72)'; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.fillStyle = '#ffd23f'; ctx.font = 'bold 64px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('🏝 PULAU SENJA', 640, 210);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 26px sans-serif';
+    ctx.fillText('Bertahanlah sebagai nelayan di pulau tropis', 640, 260);
+    ctx.font = '20px sans-serif'; ctx.fillStyle = '#ddd';
+    ctx.fillText('Siang: tebang palem, pancing ikan, pecah batu. Malam: penunggu datang —', 640, 310);
+    ctx.fillText('nyalakan api unggun atau bangun pagar. Lapar menggerus nyawa.', 640, 340);
+    ctx.fillStyle = '#7dff8a'; ctx.font = 'bold 24px sans-serif';
+    ctx.fillText('▶ Klik / tekan tombol apa saja untuk mulai', 640, 420);
+    ctx.fillStyle = '#ccc'; ctx.font = '17px sans-serif';
+    ctx.fillText('WASD gerak • Klik tebang/serang • E kumpul • C craft • P jeda • M suara', 640, 470);
+  }
+  // Jeda.
+  if (state.paused && state.started && !state.over) {
+    ctx.fillStyle = 'rgba(0,0,0,0.6)'; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 48px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('⏸ JEDA — tekan P', 640, 360);
+  }
+  // Game over.
+  if (state.over) {
+    ctx.fillStyle = 'rgba(10,0,0,0.75)'; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.fillStyle = '#ff5a4e'; ctx.font = 'bold 56px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('☠ KAMU TIDAK BERTAHAN', 640, 300);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 28px sans-serif';
+    ctx.fillText('Bertahan ' + (state.day - 1) + ' hari penuh • Kayu ' + state.inv.wood + ' • Ikan ' + state.inv.fish, 640, 360);
+    ctx.fillStyle = '#7dff8a'; ctx.font = 'bold 24px sans-serif';
+    ctx.fillText('Tekan R untuk main lagi', 640, 430);
+  }
+}
+
+// ===== shots.js =====
+// shots.js — staging deterministik untuk 4 screenshot (?shot=cover|gather|build|threat).
+
+function applyShot(state, shot) {
+  state.started = true;
+  state.paused = false;
+  const p = state.player;
+  if (shot === 'cover') {
+    // MALAM, api menyala, nelayan besar di tengah, ancaman dari tepi, HUD penuh.
+    state.time = 214;
+    state.day = 3; state.dayT = 62; state.darkness = 0.92;
+    state.health = 78; state.hunger = 54;
+    state.inv = { wood: 8, stone: 4, fish: 5, spear: 1 };
+    p.hasSpear = true; p.x = 640; p.y = 480;
+    state.world.fire = { x: 560, y: 540, lit: true, fuel: 100 };
+    state.world.fences.push({ x: 820, y: 520, hp: 30 });
+    spawnThreat(state, 'wraith', 150, 300);
+    spawnThreat(state, 'wraith', 1130, 260);
+    state.shark = spawnThreat(state, 'shark', 1080, 120);
+    addFloater(state, 700, 380, '+1 Kayu', '#ffd23f');
+    addFloater(state, 560, 420, '+10 Makanan', '#7dff8a');
+    state.banner = null;
+  } else if (shot === 'gather') {
+    // SIANG, menebang palem, angka resource naik.
+    state.time = 38;
+    state.day = 1; state.dayT = 20; state.darkness = 0.08;
+    state.health = 96; state.hunger = 82;
+    state.inv = { wood: 4, stone: 1, fish: 2, spear: 0 };
+    const palm = state.world.palms[0];
+    p.x = palm.x - 60; p.y = palm.y + 30; p.swing = 0.3;
+    addFloater(state, palm.x, palm.y - 60, '+1 Kayu', '#ffd23f');
+    addFloater(state, palm.x + 40, palm.y - 90, '+1 Kayu', '#ffd23f');
+    state.world.fire = null;
+  } else if (shot === 'build') {
+    // Craft api unggun + pagar, menu craft terbuka (kiri), pemain di kanan.
+    state.time = 96;
+    state.day = 1; state.dayT = 45; state.darkness = 0.35;
+    state.health = 88; state.hunger = 70;
+    state.inv = { wood: 9, stone: 3, fish: 3, spear: 0 };
+    p.x = 880; p.y = 500; p.dir = -1;
+    state.world.fire = { x: 780, y: 560, lit: true, fuel: 100 };
+    state.world.fences.push({ x: 660, y: 560, hp: 30 });
+    state.world.fences.push({ x: 1020, y: 560, hp: 30 });
+    state.craftOpen = true;
+    addFloater(state, 780, 480, 'API MENYALA!', '#ff9a3c');
+  } else if (shot === 'threat') {
+    // MALAM BADAI: penunggu + hiu dekat, damage number, banner Hari 3.
+    state.time = 233;
+    state.day = 3; state.dayT = 66; state.darkness = 0.95;
+    state.health = 42; state.hunger = 30;
+    state.inv = { wood: 2, stone: 1, fish: 1, spear: 1 };
+    p.hasSpear = true; p.x = 640; p.y = 470; p.hurt = 0.4;
+    state.rain = true; state.rainT = 60;
+    state.world.fire = { x: 540, y: 540, lit: true, fuel: 60 };
+    spawnThreat(state, 'wraith', 760, 420);
+    spawnThreat(state, 'wraith', 520, 380);
+    state.shark = spawnThreat(state, 'shark', 950, 150);
+    addFloater(state, p.x, p.y - 80, '-12', '#ff5a4e');
+    addFloater(state, 760, 340, '-14', '#ffd23f');
+    state.banner = '🏝 HARI 3 BERTAHAN';
+  }
+  state.shot = shot;
+}
+
+// ===== main.js =====
+// main.js — loop game Pulau Senja: state, update siang/malam, input, render.
+
+function createState(seed) {
+  const rng = makeRng(seed);
+  const state = {
+    seed, rng, time: 0, day: 1, dayT: 10, darkness: 0.1,
+    health: 100, hunger: 100,
+    inv: { wood: 0, stone: 0, fish: 0, spear: 0 },
+    selected: 0, player: createPlayer(), world: createWorld(rng),
+    threats: [], shark: null, floaters: [], shake: 0,
+    rain: false, rainT: 0, started: false, paused: false, over: false,
+    craftOpen: false, banner: null, shot: null, audio: createAudio(),
+  };
+  return state;
+}
+function updateDarkness(state) {
+  // Siklus: siang (0-0.45) → senja (0.45-0.62) → malam (0.62-0.95) → fajar.
+  const ph = state.dayT / DAY_LEN;
+  if (ph < 0.45) state.darkness = 0.08;
+  else if (ph < 0.62) state.darkness = 0.08 + (ph - 0.45) / 0.17 * 0.5;
+  else if (ph < 0.95) state.darkness = 0.58 + (ph - 0.62) / 0.33 * 0.4;
+  else state.darkness = 0.98 - (ph - 0.95) / 0.05 * 0.9;
+  state.darkness = Math.max(0.05, Math.min(0.98, state.darkness));
+}
+function stepGame(state, input, dt) {
+  if (state.shot) return; // staging screenshot: momen beku, deterministik
+  state.time += dt;
+  if (!state.started || state.paused || state.over) return;
+  const prevDay = state.day;
+  state.dayT += dt;
+  if (state.dayT >= DAY_LEN) {
+    state.dayT -= DAY_LEN; state.day += 1;
+    state.banner = '☀️ HARI ' + state.day + ' — KAMU BERTAHAN';
+    setTimeout(() => { state.banner = null; }, 2600);
+    state.audio.day();
+  }
+  updateDarkness(state);
+  updatePlayer(state, input, dt);
+  updateThreats(state, dt);
+  if (state.world.fire) {
+    state.world.fire.fuel -= dt * 0.4;
+    if (state.world.fire.fuel <= 0) { state.world.fire = null; }
+  }
+  for (const f of state.floaters) f.life -= dt;
+  state.floaters = state.floaters.filter((f) => f.life > 0);
+  if (state.shake > 0) state.shake = Math.max(0, state.shake - dt * 30);
+  const press = consumePress(input);
+  if (press === 'KeyE') gather(state);
+  else if (press === 'KeyC') state.craftOpen = !state.craftOpen;
+  else if (press === 'KeyP') state.paused = !state.paused;
+  else if (press === 'KeyM') state.audio.toggleMute();
+  else if (press && press.startsWith('Digit')) craftByKey(state, press.slice(5));
+  if (consumeClick(input)) attack(state);
+  if (prevDay !== state.day) state.banner = '☀️ HARI ' + state.day + ' — KAMU BERTAHAN';
+}
+
+function boot() {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const params = new URLSearchParams(location.search);
+  const seed = params.get('seed') ? hashSeed(params.get('seed')) : 20261201;
+  const state = createState(seed);
+  const input = createInput(canvas);
+  const shot = params.get('shot');
+  if (shot) applyShot(state, shot);
+  canvas.addEventListener('mousedown', () => { if (!state.started) state.started = true; });
+  window.addEventListener('keydown', (e) => {
+    if (!state.started) state.started = true;
+    if (e.code === 'KeyR' && state.over) {
+      const fresh = createState(seed);
+      Object.assign(state, fresh);
+      if (shot) applyShot(state, shot);
+    }
+  });
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    stepGame(state, input, dt);
+    ctx.save();
+    if (state.shake > 0) ctx.translate((Math.random() - 0.5) * state.shake, (Math.random() - 0.5) * state.shake);
+    drawWorld(ctx, state);
+    ctx.restore();
+    drawHUD(ctx, state);
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+  return state;
+}
+if (typeof document !== 'undefined') boot();
+
+</script>
+</body>
+</html>
