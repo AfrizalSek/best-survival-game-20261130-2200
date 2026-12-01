@@ -1,3 +1,7 @@
+// Entrypoint "Pulau Senja" — game survival nelayan pulau tropis.
+// Menyalin game/ dan screenshots/ dari sebelah file ini ke /output,
+// lalu menulis /output/dossier.json, ringkasan yang dibaca juri.
+// Dijalankan sekali saat grading; tidak ada logika permainan di sini.
 // A working best-game-01 entry (Node 22, standard library only): the game is this directory's
 // game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
 // modules, no library and no network request), and the program hands it in. It copies game/ and
